@@ -33,6 +33,11 @@ from mava.evaluator import ActorState, EvalActFn, get_eval_fn, get_num_eval_envs
 from mava.networks import SableNetwork
 from mava.networks.utils.sable import get_init_hidden_state
 from mava.systems.ppo.types import PPOTransition as Transition
+from mava.systems.sable.scbe_telemetry import (
+    compute_decay_kappas,
+    scbe_hidden_state_callback,
+    scbe_telemetry_enabled,
+)
 from mava.systems.sable.types import (
     ActorApply,
     HiddenStates,
@@ -61,6 +66,13 @@ def get_learner_fn(
     # Get apply functions for executing and training the network.
     sable_action_select_fn, sable_apply_fn = apply_fns
     num_envs = config.arch.num_envs
+    telemetry_enabled = scbe_telemetry_enabled()
+    telemetry_decay_kappas = jnp.asarray(
+        compute_decay_kappas(
+            n_head=config.network.net_config.n_head,
+            decay_scaling_factor=config.network.memory_config.decay_scaling_factor,
+        )
+    )
 
     def _update_step(learner_state: LearnerState, _: Any) -> Tuple[LearnerState, Tuple]:
         """A single update of the network.
@@ -88,13 +100,14 @@ def get_learner_fn(
         ) -> Tuple[LearnerState, Tuple[Transition, Metrics]]:
             """Step the environment."""
             params, opt_states, key, env_state, last_timestep, hstates = learner_state
+            previous_hstates = hstates
 
             # Select action
             key, policy_key = jax.random.split(key)
 
             # Apply the actor network to get the action, log_prob, value and updated hstates.
             last_obs = last_timestep.observation
-            action, log_prob, value, hstates = sable_action_select_fn(  # type: ignore
+            action, log_prob, value, updated_hstates = sable_action_select_fn(  # type: ignore
                 params,
                 last_obs,
                 hstates,
@@ -106,8 +119,31 @@ def get_learner_fn(
 
             # Reset hidden state if done.
             done = timestep.last()
-            done = jnp.expand_dims(done, (1, 2, 3, 4))
-            hstates = tree.map(lambda hs: jnp.where(done, jnp.zeros_like(hs), hs), hstates)
+            done_expanded = jnp.expand_dims(done, (1, 2, 3, 4))
+            hstates = tree.map(
+                lambda hs: jnp.where(done_expanded, jnp.zeros_like(hs), hs), updated_hstates
+            )
+
+            if telemetry_enabled:
+                decayed_hstates = tree.map(
+                    lambda hs: hs * telemetry_decay_kappas,
+                    previous_hstates,
+                )
+                step_count = last_obs.step_count
+                if step_count is None:
+                    step_count = jnp.full_like(last_timestep.reward, -1, dtype=jnp.int32)
+
+                # Export summaries on the host without changing policy execution.
+                jax.debug.callback(
+                    scbe_hidden_state_callback,
+                    previous_hstates,
+                    decayed_hstates,
+                    updated_hstates,
+                    hstates,
+                    done,
+                    step_count,
+                    ordered=False,
+                )
 
             prev_done = last_timestep.last().repeat(env.num_agents).reshape(num_envs, -1)
             transition = Transition(
